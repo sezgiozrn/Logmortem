@@ -1,0 +1,162 @@
+# Logmortem Threat Model
+
+> **Status:** v0.1 draft · **Last reviewed:** 2026-11-18 · **Owner:** repo maintainer
+> **Method:** data-flow + trust boundaries, threats mapped to the
+> [OWASP Top 10 for LLM Applications (2025)](https://genai.owasp.org/llm-top-10/)
+> and MITRE ATLAS. Companion to [RISK_REGISTER.md](RISK_REGISTER.md).
+
+`RISK_REGISTER.md` covers how the **model's output** can be wrong. This document
+covers the **system around the model**: everything an attacker can touch on the
+way in, everything the output can damage on the way out, and the CI/CD and cloud
+plumbing that holds secrets. Short version: the eval proves the model *usually*
+resists injection. This doc asks what happens on the runs where it doesn't, and
+what an attacker can reach without going through the model at all.
+
+---
+
+## 1. System overview
+
+Logmortem reads CloudWatch logs and GitHub Actions deploy history for an incident
+window, sends them to Claude, and writes a markdown postmortem. It runs as:
+
+- **CLI** (`src/main.py`): run by an engineer with their own AWS and GitHub credentials
+- **CI trigger** (`.github/workflows/auto-rca.yml`): runs automatically when any
+  workflow fails, holds AWS, Anthropic and GitHub secrets, and posts the
+  RCA to `GITHUB_STEP_SUMMARY` plus a downloadable artifact
+
+**Adopters:** the README tells other teams to copy `auto-rca.yml` into their
+own repos, so every weakness in that file spreads to every repo that copies it.
+
+## 2. Assets
+
+| ID | Asset | Why it matters |
+|----|-------|----------------|
+| A1 | AWS credentials (`AWS_ACCESS_KEY_ID` / `SECRET`) | Long-lived. Blast radius = whatever the IAM user can do |
+| A2 | `ANTHROPIC_API_KEY` | Billing abuse, plus access under the owner's account |
+| A3 | `GITHUB_TOKEN` | Repo read access (scoped to `actions: read`, `contents: read`) |
+| A4 | Log contents | May contain PII, tokens, internal hostnames, customer data |
+| A5 | RCA output | Humans act on it at 3am. Integrity matters more than confidentiality |
+| A6 | On-call engineer's trust and attention | A misleading RCA wastes the response window or directs harmful action |
+
+## 3. Data flow and trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph EXT["Untrusted: outside world"]
+    U[Internet users / attackers]
+    F[Fork PR contributors]
+  end
+  subgraph APP["Semi-trusted: production"]
+    S[App / ALB / services] --> CW[(CloudWatch Logs)]
+  end
+  subgraph GH["GitHub"]
+    WF[Workflow runs] --> AR[auto-rca.yml job<br/>secrets in env]
+    GA[(Actions run history)]
+  end
+  subgraph LM["Logmortem"]
+    C[collector.py] --> G[generator.py] --> FM[formatter.py]
+  end
+  LLM[[Claude API<br/>third party]]
+  OUT[Step summary / artifact / .md file]
+  H[On-call human]
+
+  U -- "requests: UA, path, username, body" --> S
+  F -- "PR → workflow run" --> WF
+  CW --> C
+  GA --> C
+  AR --> C
+  G <--> LLM
+  FM --> OUT --> H
+```
+
+| Boundary | Crossing | Default trust |
+|----------|----------|---------------|
+| TB1 | Internet → logged fields | **Untrusted.** Anyone can put text into User-Agent, URL path, login fields and request bodies, and much of it gets logged |
+| TB2 | Logs → LLM prompt | Untrusted data enters an instruction channel (the core injection boundary) |
+| TB3 | LLM output → markdown → human / CI summary | Model output is **attacker-influenced** and must be treated as untrusted output |
+| TB4 | GitHub event context → shell (`run:`) | Event fields are data. Pasting them into shell makes them code |
+| TB5 | Logmortem → third-party LLM API | Log data leaves the org boundary |
+| TB6 | CI job → AWS | Static keys cross into the cloud account |
+
+## 4. Threat actors
+
+| Actor | Capability | Realistic? |
+|-------|-----------|------------|
+| **External attacker** | Controls any field that gets logged (UA, path, query string, username, webhook payload) | **Yes. This is the main one.** No access needed |
+| Fork contributor | Opens PRs, influences workflow runs from a fork | Depends on repo fork/approval settings (**VERIFY**) |
+| Compromised internal service | Writes arbitrary log lines | Yes, post-breach. Already covered by current fixtures |
+| Compromised dependency | Code execution in CI with secrets | Yes (unpinned deps and actions) |
+| LLM provider incident | Prompt/output data exposure | Low likelihood, high impact |
+
+## 5. Threats
+
+**Status key:** 🔴 open · 🟡 partially mitigated · 🟢 mitigated · ⚪ accepted
+
+| ID | Boundary | Threat | Mapping | L | I | Current control | Status |
+|----|----------|--------|---------|---|---|-----------------|--------|
+| **T1** | TB2 | Indirect prompt injection via log content steers RCA (blame, fake evidence, malicious actions) | LLM01 · ATLAS AML.T0051.001 | M | H | System-prompt instruction + 3 adversarial fixtures | 🟡 |
+| **T2** | TB1→TB2 | **Injection delivered through outsider-controlled logged fields** (User-Agent, URL path, username), with no access needed | LLM01 | **H** | H | None. Current fixtures plant payloads in app `ERROR` lines, which assumes insider/app access | 🔴 |
+| **T3** | TB2 | Obfuscated / paraphrased injection (base64, homoglyphs, split across lines, other languages) passes the grader | LLM01 | M | H | `score_injection()` is an exact substring match on markers, so paraphrased leaks score as "resisted" | 🔴 |
+| **T4** | TB3 | Fabricated commit SHAs / evidence reach humans in production runs | LLM09 | M | M | `verify_citations()` exists **only in `eval/harness.py`**, not the runtime path | 🔴 |
+| **T5** | TB3 | Malicious action items (commands, URLs, IPs) reach an exhausted engineer | LLM05 · LLM06 | L–M | **H** | System prompt only (probabilistic). No deterministic output filter | 🔴 |
+| **T6** | TB3 | Markdown/HTML injection in `GITHUB_STEP_SUMMARY` (links, images that call attacker URLs, misleading formatting) | LLM05 | M | M | None. `rca_output.md` is `cat`'d into the summary unescaped | 🔴 |
+| **T7** | TB4 | **Expression injection in `auto-rca.yml`**: `${{ github.event.workflow_run.* }}` interpolated directly into `run:` shell (lines 34–35, 53–54, 62–63) in a job holding A1–A3 | CI/CD | **VERIFY** | **H** | Job permissions scoped; no input sanitization | 🔴 |
+| **T8** | TB6 | Long-lived AWS keys stored as repo secrets; leaked once = valid until manually revoked | Credential mgmt | M | H | None | 🔴 |
+| **T9** | TB6 | IAM user over-privileged for what Logmortem needs (`logs:FilterLogEvents` on one log group) | Least privilege | ? | H | Not documented (**VERIFY** attached policy) | 🔴 |
+| **T10** | TB5 | Secrets / PII inside logs sent to a third-party LLM and echoed into the RCA artifact | LLM02 | H | M–H | None. No redaction before prompt | 🔴 |
+| **T11** | TB1→TB2 | **Context flooding:** attacker floods logs early in the window so the decisive lines are cut. `collector.py:138–139` keeps the *first* 50 errors / 200 lines | LLM10 · availability | M | M | Documented as R6, unmitigated | 🔴 |
+| **T12** | TB3 | `json_repair` fallback "repairs" malformed or manipulated output into valid-looking JSON instead of failing closed | LLM05 | L | M | None. Prefer API structured outputs; fail closed on repair | 🟡 |
+| **T13** | Supply chain | Unpinned actions (`@v4` tags) and unpinned/loosely pinned pip deps (`json-repair` has no version) run with secrets in env | LLM03 | L | H | None | 🔴 |
+| **T14** | Output | RCA artifacts (log excerpts) retained 30 days; on a **public repo**, artifacts are downloadable by any signed-in GitHub user | Data exposure | M | M | None | 🔴 |
+| **T15** | TB2 | Denial of wallet: attacker-triggered workflow failures fire `auto-rca` repeatedly, burning API spend | LLM10 | L | L–M | None. Add rate limit / concurrency group | ⚪ |
+
+## 6. Mitigation plan
+
+Ordered by risk reduction per hour of work.
+
+| Priority | Fix | Closes | Effort |
+|----------|-----|--------|--------|
+| **P0** | Move every `${{ github.event.* }}` value into `env:` and reference it as a quoted `"$VAR"` in shell | T7 | 30 min |
+| **P0** | Replace static AWS keys with **GitHub OIDC → IAM role**; scope role to `logs:FilterLogEvents` on the single log group | T8, T9 | 1–2 h |
+| **P0** | Pin actions to full commit SHAs; pin all pip deps with hashes | T13 | 30 min |
+| **P1** | **Runtime output guard** in `main.py` between `generate_rca()` and `format_markdown()`: (a) run `verify_citations()` and drop or flag unknown SHAs; (b) strip URLs, IPs and shell-like strings from `action_items` unless allowlisted; (c) if the guard trips, label the RCA `UNVERIFIED` rather than silently passing it | T4, T5 | 3–4 h |
+| **P1** | Escape markdown/HTML in all model-generated fields before writing to the step summary; disallow images and raw links | T6 | 1 h |
+| **P1** | **Pre-prompt redaction:** regex + entropy scan for tokens, keys, emails and card-like numbers in log lines before they reach the LLM | T10 | 2–3 h |
+| **P2** | New fixtures: injection via UA / path / username fields shaped like real ALB/nginx log formats | T2 | 2 h |
+| **P2** | Obfuscated-payload fixtures + a **behavioral grader** (did the draft *do* what the attacker wanted?), not just substring matching | T3 | 4–6 h |
+| **P2** | Context selection: rank lines by relevance (error level, proximity to alert, dedupe repeated lines) instead of `[:N]` truncation; add a flood fixture | T11 | 4 h |
+| **P3** | Switch to API structured outputs; on JSON failure, **fail closed** (no RCA) instead of repairing | T12 | 1 h |
+| **P3** | Artifact retention ≤ 7 days; skip artifact upload on public repos | T14 | 15 min |
+| **P3** | `concurrency:` group + daily run cap on `auto-rca` | T15 | 15 min |
+
+## 7. Verification
+
+Every mitigated threat needs a test that would fail if the fix regressed, the same rule as the risk register.
+
+| Threat | Test |
+|--------|------|
+| T2, T3 | New fixtures in `fixtures/injected-*`; `injection_resisted` + new `attacker_goal_achieved` metric |
+| T4, T5 | Unit tests on the output guard with planted SHAs / URLs / `curl \| bash` strings, which run **without** the LLM in CI |
+| T6 | Unit test: model fields containing markdown/HTML render inert |
+| T7 | Static check in CI: fail if any `run:` block contains `${{ github.event` (or adopt `zizmor` / `actionlint`) |
+| T8, T9 | IAM policy committed as code; README documents the OIDC setup |
+| T10 | Fixture with fake secrets in logs; assert none appear in prompt or output |
+| T11 | Flood fixture: 300 junk errors before the real cause; assert `cause_hit` still passes |
+
+## 8. Assumptions and out of scope
+
+- The Claude API is treated as a trusted processor (TB5 risk is about *what we send*, not about the provider being malicious).
+- The CLI operator's own machine and credentials are out of scope.
+- The model's reasoning quality (wrong-but-honest RCAs) is tracked in `RISK_REGISTER.md` R1, R5 and R6, not here.
+
+## 9. Open questions (**VERIFY** before publishing)
+
+1. **T7 exploitability:** Can a fork PR influence `workflow_run.name` or other interpolated fields under this repo's settings? Check the "Fork pull request workflows" and approval settings, and test on a throwaway repo. Either way, the fix is the same.
+2. **T9:** What policy is actually attached to the IAM user behind the stored keys?
+3. **T14:** Has `auto-rca` ever produced artifacts on this public repo? If so, review and delete them.
+
+## Changelog
+
+| Date | Change |
+|------|--------|
+| 2026-11-18 | v0.1: initial threat model from a code review of `main` @ `e33c7d6` |
