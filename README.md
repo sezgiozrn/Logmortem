@@ -42,8 +42,10 @@ and CI, secrets in the workflow, and the supply chain. Hardening in place:
 
 - **No expression injection in CI.** Event values reach shell only through `env:`;
   `tests/test_workflow_security.py` fails the build if `${{ }}` appears in any `run:` script.
-- **No stored AWS keys.** Short-lived OIDC credentials, scoped to one action
-  (`logs:FilterLogEvents`) on one log group ([docs/iam/](docs/iam/)).
+- **No stored AWS keys.** The workflow uses short-lived OIDC credentials, and the
+  IAM role and policy that scope it to one action (`logs:FilterLogEvents`) on one
+  log group are committed as code ([docs/iam/](docs/iam/)). The AWS-side setup is
+  still pending, so the live auto-RCA trigger isn't wired to an account yet.
 - **Pinned supply chain.** Actions pinned to commit SHAs; Python deps pinned with
   hashes (`--require-hashes`); Dependabot proposes updates as PRs.
 - **Runtime output guard** (`src/guard.py`). The prompt makes the model *likely* to
