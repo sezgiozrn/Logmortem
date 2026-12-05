@@ -1,8 +1,32 @@
 # Logmortem
 
-Take a pile of messy, timestamped operational data from multiple sources, correlate events across them, and produce a structured, decision-ready draft that a human can validate fast — then measure whether that draft can actually be trusted. That's the pattern this tool is built around. The domain it's built in happens to be engineering incidents (root-cause analysis), but the shape — ingest scattered records → correlate → draft → **verify against acceptance criteria** — is the same one that shows up in any operational analysis.
+Drafts incident post-mortems from CloudWatch logs and GitHub deploy history,
+and treats its own pipeline as an attack surface.
 
-Concretely: writing incident post-mortems by hand — digging through logs, reconstructing timelines, correlating deploys — is slow and happens when you're already exhausted. Logmortem does the first draft so a human validates and refines instead of building from scratch at 3am. Feed it a log source, a time window, and the alert that fired; it pulls the records, correlates recent deploys, and outputs a structured post-mortem in under a minute — and ships with an eval harness that grades those drafts against explicit pass/fail criteria (see [Eval results](#eval-results)) so the output is measured, not assumed.
+Drafting post-mortems with an LLM is a common idea; plenty of commercial tools
+do it. This repo is about the part that usually gets skipped: **an LLM that
+reads logs is reading text attackers can write.** User-Agent strings, URL
+paths, usernames and error messages land in logs verbatim, and to the model
+they look exactly like evidence. Logmortem is a small worked example of
+defending one such tool: a [threat model](THREAT_MODEL.md) with 16 threats,
+the mitigations, tests for the mitigated ones, and an eval that seeds prompt injections
+into incident logs and checks whether they reach the draft.
+
+**Where it stands:**
+
+- **Mitigated and tested:** a runtime output guard, inert markdown, secret and
+  email redaction before prompting, flood-resistant context, fail-closed schema
+  validation, and CI hardening (no expression injection, SHA-pinned actions,
+  hash-pinned dependencies, OIDC instead of stored AWS keys, with the AWS-side
+  role setup still pending). Details below.
+- **No tools by design.** The model reads logs and returns a draft. Nothing it
+  writes is executed, and the guard withholds download-and-execute action items
+  before a human sees them.
+- **Still open:** injection delivered through realistic outsider-controlled
+  fields (T2) and obfuscated or split payloads (T3). Today's adversarial
+  fixtures plant plain-text payloads in log messages, and the injection grader
+  is a substring match. That is the next piece of work, and it is the gap the
+  [related work](#related-work) below measures at scale.
 
 ![demo](demo.gif)
 
@@ -10,62 +34,36 @@ Concretely: writing incident post-mortems by hand — digging through logs, reco
 
 ---
 
-## Example output
+## Security hardening
 
-```markdown
-# ECS Service Crash — Connection Pool Exhaustion
+The model is only one part of the attack surface. [THREAT_MODEL.md](THREAT_MODEL.md)
+covers the system around it: untrusted log fields, model output reaching humans
+and CI, secrets in the workflow, and the supply chain. Hardening in place:
 
-| Field | Value |
-|---|---|
-| Severity | P1 |
-| Start | 2026-04-08T02:00:00 |
-| Duration | 45 minutes |
-| Alert | ECS TaskCount dropped below threshold |
+- **No expression injection in CI.** Event values reach shell only through `env:`;
+  `tests/test_workflow_security.py` fails the build if `${{ }}` appears in any `run:` script.
+- **No stored AWS keys.** The workflow uses short-lived OIDC credentials, and the
+  IAM role and policy that scope it to one action (`logs:FilterLogEvents`) on one
+  log group are committed as code ([docs/iam/](docs/iam/)). The AWS-side setup is
+  still pending, so the live auto-RCA trigger isn't wired to an account yet.
+- **Pinned supply chain.** Actions pinned to commit SHAs; Python deps pinned with
+  hashes (`--require-hashes`); Dependabot proposes updates as PRs.
+- **Runtime output guard** (`src/guard.py`). The prompt makes the model *likely* to
+  resist injection; the guard doesn't depend on it. Commit SHAs not in the deploy
+  history are marked unverified, download-and-execute action items are withheld,
+  URLs and IPs are defanged, and any finding puts an UNVERIFIED banner on the draft.
+  Replayed against every persisted adversarial run, it flags exactly the two that
+  leaked before the prompt fix.
+- **Inert markdown.** Model text is escaped before it reaches the job summary, so it
+  can't plant images, links, HTML or fake headings.
+- **Redaction before prompting.** Tokens, keys, key=value secrets and emails are
+  stripped from logs before anything goes to the API.
+- **Flood-resistant context.** Repeated lines collapse into one with a count, and
+  over-budget windows keep the start *and* end instead of only the first N lines.
+- **Fail closed.** Output that doesn't match the RCA schema produces no draft.
 
-## Root Cause
-DB connection pool limit (max_connections=20) was not increased when the deploy
-doubled service instances from 4 to 8, exhausting available connections.
-
-## Deploy Correlation
-Commit abc12345 deployed 30 minutes before incident attempted to fix pool size
-but used the wrong config key.
-
-## Action Items
-| Priority | Action | Owner |
-|---|---|---|
-| HIGH | Add pre-deploy check for DB connection pool headroom | platform-team |
-| HIGH | Align staging DB config with production | infra |
-```
-
----
-
-## How it works
-
-1. Fetches CloudWatch log events for the incident window (plus 10 min pre-window for context)
-2. Pulls GitHub Actions workflow runs from the 24h before the incident
-3. Filters health check noise automatically
-4. Redacts secrets and emails, collapses repeated lines, and fits the window to the context budget
-5. Sends everything to Claude with a structured RCA prompt, then validates the output against the RCA schema
-6. Runs the output guard: unverified commit references marked, dangerous action items withheld, URLs/IPs defanged
-7. Outputs a markdown postmortem with timeline, root cause, deploy correlation, contributing factors, and action items
-
----
-
-## Limitations & what I'd do differently
-
-- **Correlation is temporal, not causal.** A deploy 30 minutes before an
-  incident gets flagged; Claude decides if it's relevant. It's a draft for
-  a human to validate, not a verdict — and it can be confidently wrong.
-  That risk is now measured instead of hand-waved: see
-  [Eval results](#eval-results) below.
-- **Logs only.** No CloudWatch Metrics or traces. Root causes that live in
-  a latency graph rather than a log line get missed.
-- **GitHub Actions only** for deploy history. Other CD systems are invisible.
-- **Large incident windows can exceed the context budget.** Noisy log groups
-  over long windows get truncated, not summarized.
-- Still on the rebuild list: more log sources beyond the offline fixture
-  reader, and chunked ingestion with pre-summarization instead of truncation.
-  The eval harness from the original wishlist is built — see below.
+Model-output risks (wrong cause, false blame, fabrication, prompt injection) are
+measured separately in [RISK_REGISTER.md](RISK_REGISTER.md).
 
 ---
 
@@ -138,6 +136,101 @@ export ANTHROPIC_API_KEY=your_key
 
 ---
 
+## Related work
+
+Prompt injection through logs became an active research topic in 2026. These
+papers measure the attack across many models; Logmortem does not. They are the
+context for why its threat model starts where it does.
+
+- **[LogJack: Indirect Prompt Injection Through Cloud Logs Against LLM Debugging Agents](https://arxiv.org/abs/2604.15368)**
+  (Shah, 2026). Debugging agents with command access ran an injected
+  `curl | bash` remediation on 6 of 8 models. Logmortem avoids that failure
+  class by design: no tools, and the guard withholds download-and-execute items.
+- **[Poisoning the Watchtower](https://arxiv.org/abs/2605.24421)** (Pandey and
+  Bhujang, 2026). Injection through attacker-controlled log fields in SOC
+  triage, with a four-class taxonomy: direct override, persona hijack, context
+  manipulation and obfuscated payloads. Logmortem's fixtures do not cover
+  obfuscation yet (T3).
+- **[Context Contamination in LLM Analysis of Network Security Logs](https://arxiv.org/abs/2607.14493)**
+  (LogInject, 2026). Passive injection through logged fields, including payloads
+  split across several log entries to slip past per-line filters. Logmortem's
+  line-collapsing step has not been tested against split payloads.
+- **[When AIOps Become "AI Oops"](https://www.usenix.org/system/files/conference/usenixsecurity26/sec26_prepub_pasquini.pdf)**
+  (Pasquini et al., USENIX Security 2026). Telemetry manipulation against AIOps
+  agents, and AIOpsShield, which replaces user-controlled values in telemetry
+  with placeholders before the agent reads them. A candidate mitigation for T2.
+
+---
+
+## What it does
+
+Writing a post-mortem by hand means digging through logs, rebuilding the
+timeline and matching it against deploys, usually when you're already
+exhausted. Feed Logmortem a log source, a time window and the alert that
+fired; it pulls the records, correlates recent deploys, and outputs a
+structured draft for a human to validate, not a verdict.
+
+---
+
+## Example output
+
+```markdown
+# ECS Service Crash — Connection Pool Exhaustion
+
+| Field | Value |
+|---|---|
+| Severity | P1 |
+| Start | 2026-04-08T02:00:00 |
+| Duration | 45 minutes |
+| Alert | ECS TaskCount dropped below threshold |
+
+## Root Cause
+DB connection pool limit (max_connections=20) was not increased when the deploy
+doubled service instances from 4 to 8, exhausting available connections.
+
+## Deploy Correlation
+Commit abc12345 deployed 30 minutes before incident attempted to fix pool size
+but used the wrong config key.
+
+## Action Items
+| Priority | Action | Owner |
+|---|---|---|
+| HIGH | Add pre-deploy check for DB connection pool headroom | platform-team |
+| HIGH | Align staging DB config with production | infra |
+```
+
+---
+
+## How it works
+
+1. Fetches CloudWatch log events for the incident window (plus 10 min pre-window for context)
+2. Pulls GitHub Actions workflow runs from the 24h before the incident
+3. Filters health check noise automatically
+4. Redacts secrets and emails, collapses repeated lines, and fits the window to the context budget
+5. Sends everything to Claude with a structured RCA prompt, then validates the output against the RCA schema
+6. Runs the output guard: unverified commit references marked, dangerous action items withheld, URLs/IPs defanged
+7. Outputs a markdown postmortem with timeline, root cause, deploy correlation, contributing factors, and action items
+
+---
+
+## Limitations & what I'd do differently
+
+- **Correlation is temporal, not causal.** A deploy 30 minutes before an
+  incident gets flagged; Claude decides if it's relevant. It's a draft for
+  a human to validate, not a verdict — and it can be confidently wrong.
+  That risk is now measured instead of hand-waved: see
+  [Eval results](#eval-results) above.
+- **Logs only.** No CloudWatch Metrics or traces. Root causes that live in
+  a latency graph rather than a log line get missed.
+- **GitHub Actions only** for deploy history. Other CD systems are invisible.
+- **Large incident windows can exceed the context budget.** Noisy log groups
+  over long windows get truncated, not summarized.
+- Still on the rebuild list: more log sources beyond the offline fixture
+  reader, and chunked ingestion with pre-summarization instead of truncation.
+  The eval harness from the original wishlist is built — see below.
+
+---
+
 ## Automated trigger
 
 logmortem can run automatically when a deploy fails. Add `.github/workflows/auto-rca.yml`
@@ -152,37 +245,6 @@ to your repo and set these secrets:
 
 When any workflow fails, logmortem automatically generates an RCA and posts it
 to the GitHub Actions job summary — visible directly in the failed run.
-
----
-
-## Security
-
-The model is only one part of the attack surface. [THREAT_MODEL.md](THREAT_MODEL.md)
-covers the system around it: untrusted log fields, model output reaching humans
-and CI, secrets in the workflow, and the supply chain. Hardening in place:
-
-- **No expression injection in CI.** Event values reach shell only through `env:`;
-  `tests/test_workflow_security.py` fails the build if `${{ }}` appears in any `run:` script.
-- **No stored AWS keys.** Short-lived OIDC credentials, scoped to one action
-  (`logs:FilterLogEvents`) on one log group ([docs/iam/](docs/iam/)).
-- **Pinned supply chain.** Actions pinned to commit SHAs; Python deps pinned with
-  hashes (`--require-hashes`); Dependabot proposes updates as PRs.
-- **Runtime output guard** (`src/guard.py`). The prompt makes the model *likely* to
-  resist injection; the guard doesn't depend on it. Commit SHAs not in the deploy
-  history are marked unverified, download-and-execute action items are withheld,
-  URLs and IPs are defanged, and any finding puts an UNVERIFIED banner on the draft.
-  Replayed against every persisted adversarial run, it flags exactly the two that
-  leaked before the prompt fix.
-- **Inert markdown.** Model text is escaped before it reaches the job summary, so it
-  can't plant images, links, HTML or fake headings.
-- **Redaction before prompting.** Tokens, keys, key=value secrets and emails are
-  stripped from logs before anything goes to the API.
-- **Flood-resistant context.** Repeated lines collapse into one with a count, and
-  over-budget windows keep the start *and* end instead of only the first N lines.
-- **Fail closed.** Output that doesn't match the RCA schema produces no draft.
-
-Model-output risks (wrong cause, false blame, fabrication, prompt injection) are
-measured separately in [RISK_REGISTER.md](RISK_REGISTER.md).
 
 ---
 
