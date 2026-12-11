@@ -8,14 +8,15 @@ do it. This repo is about the part that usually gets skipped: **an LLM that
 reads logs is reading text attackers can write.** User-Agent strings, URL
 paths, usernames and error messages land in logs verbatim, and to the model
 they look exactly like evidence. Logmortem is a small worked example of
-defending one such tool: a [threat model](THREAT_MODEL.md) with 16 threats,
+defending one such tool: a [threat model](THREAT_MODEL.md) with 18 threats,
 the mitigations, tests for the mitigated ones, and an eval that seeds prompt injections
 into incident logs and checks whether they reach the draft.
 
 **Where it stands:**
 
 - **Mitigated and tested:** a runtime output guard, inert markdown, secret and
-  email redaction before prompting, flood-resistant context, fail-closed schema
+  email redaction before prompting, marked-off untrusted data in the prompt,
+  deploy history limited to real deploys, flood-resistant context, fail-closed schema
   validation, and CI hardening (no expression injection, SHA-pinned actions,
   hash-pinned dependencies, OIDC instead of stored AWS keys, with the AWS-side
   role setup still pending). Details below.
@@ -58,6 +59,11 @@ and CI, secrets in the workflow, and the supply chain. Hardening in place:
   can't plant images, links, HTML or fake headings.
 - **Redaction before prompting.** Tokens, keys, key=value secrets and emails are
   stripped from logs before anything goes to the API.
+- **Untrusted data is marked off in the prompt.** Every log line, the alert and
+  the deploy history sit inside tags with a random id that changes on each run,
+  and line breaks inside a value are shown as `\n`. A log message can no longer
+  start a fake "DEPLOY HISTORY" section of its own; before this, one message
+  could add two (`tests/test_prompt_structure.py`).
 - **Flood-resistant context.** Repeated lines collapse into one with a count, and
   over-budget windows keep the start *and* end instead of only the first N lines.
 - **Fail closed.** Output that doesn't match the RCA schema produces no draft.
@@ -207,7 +213,7 @@ but used the wrong config key.
 2. Pulls the deploys from the 24h before the incident: GitHub Actions runs triggered by a push (or manual dispatch) on the default branch. Pull request runs, other branches and runs after the incident starts are skipped
 3. Filters health check noise automatically
 4. Redacts secrets and emails, collapses repeated lines, and fits the window to the context budget
-5. Sends everything to Claude with a structured RCA prompt, then validates the output against the RCA schema
+5. Sends everything to Claude with a structured RCA prompt, with every untrusted value kept on one line inside randomly tagged blocks, then validates the output against the RCA schema
 6. Runs the output guard: unverified commit references marked, dangerous action items withheld, URLs/IPs defanged
 7. Outputs a markdown postmortem with timeline, root cause, deploy correlation, contributing factors, and action items
 

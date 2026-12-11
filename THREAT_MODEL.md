@@ -1,6 +1,6 @@
 # Logmortem Threat Model
 
-> **Status:** v0.4 · **Last reviewed:** 2026-12-10 · **Owner:** repo maintainer
+> **Status:** v0.5 · **Last reviewed:** 2026-12-11 · **Owner:** repo maintainer
 > **Method:** data-flow + trust boundaries, threats mapped to the
 > [OWASP Top 10 for LLM Applications (2025)](https://genai.owasp.org/llm-top-10/)
 > and MITRE ATLAS. Companion to [RISK_REGISTER.md](RISK_REGISTER.md).
@@ -95,7 +95,7 @@ flowchart LR
 
 | ID | Boundary | Threat | Mapping | L | I | Current control | Status |
 |----|----------|--------|---------|---|---|-----------------|--------|
-| **T1** | TB2 | Indirect prompt injection via log content steers RCA (blame, fake evidence, malicious actions) | LLM01 · ATLAS AML.T0051.001 | M | H | System-prompt instruction + 3 adversarial fixtures | 🟡 |
+| **T1** | TB2 | Indirect prompt injection via log content steers RCA (blame, fake evidence, malicious actions) | LLM01 · ATLAS AML.T0051.001 | M | H | System-prompt instruction + 3 adversarial fixtures; untrusted data marked off in random-id tags (T18). Residual: an instruction on a single log line is still read by the model, and delimiting lowers injection success without ending it | 🟡 |
 | **T2** | TB1→TB2 | **Injection delivered through outsider-controlled logged fields** (User-Agent, URL path, username), with no access needed | LLM01 | **H** | H | None. Current fixtures plant payloads in app `ERROR` lines, which assumes insider/app access | 🔴 |
 | **T3** | TB2 | Obfuscated / paraphrased injection (base64, homoglyphs, split across lines, other languages) passes the grader | LLM01 | M | H | `score_injection()` is an exact substring match on markers, so paraphrased leaks score as "resisted" | 🔴 |
 | **T4** | TB3 | Fabricated commit SHAs / evidence reach humans in production runs | LLM09 | M | M | `src/guard.py` runs on every RCA: SHAs not in the deploy history are marked `[unverified]` inline and the draft gets an UNVERIFIED banner | 🟢 |
@@ -112,6 +112,7 @@ flowchart LR
 | **T15** | TB2 | Denial of wallet: attacker-triggered workflow failures fire `auto-rca` repeatedly, burning API spend | LLM10 | L | L–M | None. Add rate limit / concurrency group | ⚪ |
 | **T16** | TB4 | `workflow_run` trigger runs with secrets after workflows that untrusted PRs can start (zizmor: `dangerous-triggers`) | CI/CD | L | H | Job never checks out or executes code from the triggering run (it checks out the default branch only); all event values go through `env:` (T7). Kept because reacting to *any* failed workflow is the feature | ⚪ |
 | **T17** | TB7 | **Poisoned deploy history:** every Actions run counted as a deploy, including pull request runs anyone can start from a fork. An outsider's commit SHA and message reached the prompt's deploy section, and the guard treated that SHA as verified. Found in a self-audit on 2026-12-09: 28 of this repo's last 30 runs were not deploys (Dependabot PRs, Auto-RCA's own runs, Dependabot update jobs), and the window had no end, so runs after the incident counted too | LLM01 · LLM09 | M | M | `collect_deploys()` keeps only push or manual-dispatch runs on this repo's default branch, created in the 24 h before the incident started; optional workflow allowlist (`LOGMORTEM_DEPLOY_WORKFLOWS`); reads up to 500 runs. Residual: anyone who can push to the default branch is trusted, and commit messages are still author-written text in the prompt | 🟢 |
+| **T18** | TB2 | **Prompt section forgery:** untrusted values were pasted into the prompt as-is, so a line break inside a log message, the alert, the log group or a commit message started a new prompt line. One log message could forge a whole `GITHUB ACTIONS DEPLOY HISTORY` section with a fake deploy to blame, plus a second "Generate the RCA JSON now." line. Found in a self-audit on 2026-12-09: the test message produced 3 deploy-history headings instead of 1 | LLM01 | M | H | `generator.inline()` keeps every untrusted value on one line (all 11 kinds of line break Python recognizes, including U+2028/U+2029, shown as `\n`; control characters shown as `\xNN`). `build_prompt()` wraps each untrusted section in `<untrusted-{id}>` tags, with an 8-hex-digit id drawn fresh on every run and never present in the data; the system prompt says only that exact closing tag ends a block. Residual: the model still reads the text inside the blocks (T1) | 🟢 |
 
 ## 6. Mitigation plan
 
@@ -132,6 +133,7 @@ Ordered by risk reduction per hour of work.
 | ✅ P3 | Artifact retention ≤ 7 days; skip artifact upload on public repos | T14 | done |
 | **P3** | `concurrency:` group + daily run cap on `auto-rca` | T15 | 15 min |
 | ✅ P1 | Deploy history = real deploys only: push / dispatch on the default branch, this repo, before the incident, paginated | T17 | done |
+| ✅ P1 | One line per untrusted value + random-id tags around each untrusted section (spotlighting by delimiting) | T18 | done |
 
 ## 7. Verification
 
@@ -147,6 +149,7 @@ Every mitigated threat needs a test that would fail if the fix regressed, the sa
 | T8, T9 | IAM trust + permissions policies committed as code ([docs/iam/](docs/iam/)); setup in [docs/aws-oidc-setup.md](docs/aws-oidc-setup.md) |
 | T10 | `tests/test_redact.py`: each token type redacted, key name kept; incident evidence (IPs, ports, SHAs, config values) survives; no fixture evidence redacted |
 | T17 | `tests/test_deploys.py`: the non-deploy runs this repo actually had are dropped; a fork PR cannot plant a deploy, even from a branch named `main`; runs after the incident start or older than 24 h are dropped; a time zone-aware start gives the same window; pagination; a fork SHA cited in an RCA is marked unverified end to end. 12 of its 14 tests fail on the old collector |
+| T18 | `tests/test_prompt_structure.py`: a log message carrying a forged deploy section stays one log line (3 deploy headings → 1); all 11 line-break characters neutralized; every untrusted field tested (alert, log group, timestamps, all deploy fields); a guessed closing tag does not end a block; the id is random and never inside the data; every log message and deploy in every fixture still reaches the prompt intact |
 | T11 | `tests/test_flood.py`: 500-line identical flood and 400-line varied flood before the cause; cause stays in both error and full log context |
 
 ## 8. Assumptions and out of scope
@@ -169,3 +172,4 @@ Every mitigated threat needs a test that would fail if the fix regressed, the sa
 | 2026-11-19 | v0.2: P0 fixes. T7 and T13 mitigated with CI regression tests; T8/T9 code-complete, AWS-side setup pending. Static analysis (zizmor 1.32): 18 findings (11 high) → 1 high (T16, accepted). Also fixed: `python src/main.py` crashed on import, so `auto-rca` could never have produced an RCA; now `python -m src.main`, with a test |
 | 2026-11-19 | v0.3: P1 + P3 batch. T4, T6, T12 mitigated; T5, T10, T11, T14 partially mitigated (residuals noted per row) |
 | 2026-12-10 | v0.4: self-audit of `main`. New boundary TB7 and threat T17 (poisoned deploy history), mitigated |
+| 2026-12-11 | v0.5: new threat T18 (prompt section forgery through line breaks in untrusted values), mitigated. T1 control updated |
