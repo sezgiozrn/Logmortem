@@ -6,7 +6,7 @@ import os
 import re
 import boto3
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from src.redact import redact_events
 
@@ -104,11 +104,78 @@ def collect_logs(log_group: str, start_time: datetime, end_time: datetime) -> li
     return sorted(events, key=lambda x: x["timestamp"])
 
 
-def collect_deploys(repo: str, start_time: datetime) -> list[dict]:
+# Which workflow runs count as deploys (THREAT_MODEL T17)
+DEPLOY_EVENTS = ("push", "workflow_dispatch")
+DEPLOY_LOOKBACK = timedelta(hours=24)
+RUNS_PER_PAGE = 100
+MAX_RUN_PAGES = 5
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Naive datetimes are taken as UTC; aware ones are converted to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _gh_time(value: str) -> datetime | None:
+    """Parse a GitHub API timestamp (2026-12-01T10:00:00Z). None if missing or malformed."""
+    if not value:
+        return None
+    try:
+        return _as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def deploy_skip_reason(run: dict, repo: str, branch: str, workflows: set[str]) -> str | None:
     """
-    Fetch GitHub Actions workflow runs for the repo in the 24h window
-    before the incident start time.
-    Returns list of {time, workflow, status, commit, author} dicts.
+    Why a workflow run is not a deploy, or None if it is one.
+
+    Every Actions run used to count as deploy history, including pull
+    request runs. Anyone can start one from a fork, so an outsider's commit
+    SHA and message reached the prompt's deploy section and the output
+    guard treated that SHA as verified. Only runs triggered by a push (or a
+    manual dispatch) on this repo's default branch count now.
+    """
+    if run.get("event") not in DEPLOY_EVENTS:
+        return f"event {run.get('event') or 'unknown'}"
+    if run.get("head_branch") != branch:
+        return "not the default branch"
+    head_repo = ((run.get("head_repository") or {}).get("full_name") or "").lower()
+    if head_repo != repo.lower():
+        return "commit from another repository"
+    if workflows and run.get("name") not in workflows:
+        return "not a deploy workflow"
+    return None
+
+
+def _default_branch(repo: str, headers: dict) -> str:
+    try:
+        r = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=10)
+        r.raise_for_status()
+        return r.json().get("default_branch") or "main"
+    except requests.exceptions.RequestException:
+        return "main"
+
+
+def collect_deploys(
+    repo: str,
+    start_time: datetime,
+    branch: str | None = None,
+    workflows: list[str] | None = None,
+) -> list[dict]:
+    """
+    Fetch the deploys in the 24h before the incident start: workflow runs
+    triggered by a push or manual dispatch on the repo's default branch,
+    created before the incident started.
+
+    branch defaults to LOGMORTEM_DEPLOY_BRANCH, else the repo's default
+    branch. workflows (or LOGMORTEM_DEPLOY_WORKFLOWS, comma-separated)
+    limits deploys to those workflow names; unset means any workflow.
+
+    Returns a list of {time, workflow, status, commit, commit_message,
+    author, url} dicts, oldest first.
     """
     token = os.getenv("GITHUB_TOKEN")
     if not token:
@@ -120,29 +187,63 @@ def collect_deploys(repo: str, start_time: datetime) -> list[dict]:
         "Accept": "application/vnd.github+json",
     }
 
-    # Look back 24h before incident
-    since = (start_time - timedelta(hours=24)).isoformat() + "Z"
+    branch = branch or os.getenv("LOGMORTEM_DEPLOY_BRANCH") or _default_branch(repo, headers)
+    if workflows is None:
+        env = os.getenv("LOGMORTEM_DEPLOY_WORKFLOWS", "")
+        workflows = [w.strip() for w in env.split(",") if w.strip()]
+    allowed = set(workflows)
+
+    end = _as_utc(start_time)
+    since = end - DEPLOY_LOOKBACK
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
     url = f"https://api.github.com/repos/{repo}/actions/runs"
-    params = {"created": f">={since}", "per_page": 50}
+    params = {
+        "created": f"{since.strftime(fmt)}..{end.strftime(fmt)}",
+        "branch": branch,
+        "per_page": RUNS_PER_PAGE,
+    }
 
-    deploys = []
+    deploys, seen, skipped = [], 0, {}
     try:
-        response = requests.get(url, headers=headers, params=params, timeout=10)
-        response.raise_for_status()
-        runs = response.json().get("workflow_runs", [])
+        for page in range(1, MAX_RUN_PAGES + 1):
+            response = requests.get(url, headers=headers,
+                                    params={**params, "page": page}, timeout=10)
+            response.raise_for_status()
+            runs = response.json().get("workflow_runs", [])
+            seen += len(runs)
 
-        for run in runs:
-            deploys.append({
-                "time": run.get("created_at", ""),
-                "workflow": run.get("name", ""),
-                "status": run.get("conclusion", run.get("status", "")),
-                "commit": run.get("head_sha", "")[:8],
-                "commit_message": run.get("head_commit", {}).get("message", "").split("\n")[0],
-                "author": run.get("head_commit", {}).get("author", {}).get("name", ""),
-                "url": run.get("html_url", ""),
-            })
+            for run in runs:
+                created = _gh_time(run.get("created_at", ""))
+                if created is None or not (since <= created <= end):
+                    reason = "outside the 24h before the incident"
+                else:
+                    reason = deploy_skip_reason(run, repo, branch, allowed)
+                if reason:
+                    skipped[reason] = skipped.get(reason, 0) + 1
+                    continue
+
+                commit = run.get("head_commit") or {}
+                deploys.append({
+                    "time": run.get("created_at", ""),
+                    "workflow": run.get("name", ""),
+                    "status": run.get("conclusion") or run.get("status") or "",
+                    "commit": (run.get("head_sha") or "")[:8],
+                    "commit_message": (commit.get("message") or "").split("\n")[0],
+                    "author": (commit.get("author") or {}).get("name", ""),
+                    "url": run.get("html_url", ""),
+                })
+
+            if len(runs) < RUNS_PER_PAGE:
+                break
+        else:
+            print(f"   ⚠️  More than {MAX_RUN_PAGES * RUNS_PER_PAGE} runs in the window; "
+                  "older ones were not read")
     except requests.exceptions.RequestException as e:
         print(f"   ⚠️  GitHub API error: {e}")
+
+    if skipped:
+        detail = ", ".join(f"{n} {why}" for why, n in sorted(skipped.items()))
+        print(f"   Kept {len(deploys)} of {seen} workflow runs as deploys (skipped: {detail})")
 
     return sorted(deploys, key=lambda x: x["time"])
 
