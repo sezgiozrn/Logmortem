@@ -204,7 +204,7 @@ but used the wrong config key.
 ## How it works
 
 1. Fetches CloudWatch log events for the incident window (plus 10 min pre-window for context)
-2. Pulls GitHub Actions workflow runs from the 24h before the incident
+2. Pulls the deploys from the 24h before the incident: GitHub Actions runs triggered by a push (or manual dispatch) on the default branch. Pull request runs, other branches and runs after the incident starts are skipped
 3. Filters health check noise automatically
 4. Redacts secrets and emails, collapses repeated lines, and fits the window to the context budget
 5. Sends everything to Claude with a structured RCA prompt, then validates the output against the RCA schema
@@ -300,6 +300,8 @@ pip install --require-hashes -r requirements.txt
 ```bash
 export ANTHROPIC_API_KEY=your_key_here
 export GITHUB_TOKEN=your_github_token      # optional, for deploy correlation
+export LOGMORTEM_DEPLOY_WORKFLOWS="Deploy to Production"  # optional: only these workflows count as deploys
+export LOGMORTEM_DEPLOY_BRANCH=main        # optional: defaults to the repo's default branch
 ```
 
 AWS credentials via standard boto3 chain (`~/.aws/credentials`, env vars, or instance profile).
