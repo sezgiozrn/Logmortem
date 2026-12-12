@@ -3,7 +3,7 @@ formatter.py — formats RCA dict into markdown and terminal output
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 # SECURITY (THREAT_MODEL T6): everything the model writes is derived from
 # untrusted log content, and this markdown is rendered in GitHub's job
@@ -27,7 +27,7 @@ def format_markdown(rca: dict, context: dict, findings: list[str] | None = None)
     `findings` come from guard.apply_guard(); any finding marks the draft
     UNVERIFIED at the top of the document.
     """
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = []
 
     # Header

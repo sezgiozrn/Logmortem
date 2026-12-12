@@ -30,12 +30,12 @@ def parse_args():
     parser.add_argument(
         "--start-time",
         required=False,
-        help="Incident start time in ISO 8601 format (e.g. 2026-04-08T02:00:00)"
+        help="Incident start time, ISO 8601. No offset means UTC (e.g. 2026-04-08T02:00:00 or 2026-04-07T19:00:00-07:00)"
     )
     parser.add_argument(
         "--end-time",
         required=False,
-        help="Incident end time in ISO 8601 format (e.g. 2026-04-08T03:00:00)"
+        help="Incident end time, ISO 8601. No offset means UTC (e.g. 2026-04-08T03:00:00)"
     )
     parser.add_argument(
         "--alert",
@@ -98,7 +98,7 @@ def main():
             end_time = datetime.fromisoformat(args.end_time)
         except ValueError as e:
             print(f"❌ Invalid timestamp format: {e}")
-            print("   Use ISO 8601 format: 2026-04-08T02:00:00")
+            print("   Use ISO 8601: 2026-04-08T02:00:00 (UTC) or add an offset, e.g. -07:00")
             sys.exit(1)
 
         log_group = args.log_group
