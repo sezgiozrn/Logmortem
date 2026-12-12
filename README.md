@@ -8,7 +8,7 @@ do it. This repo is about the part that usually gets skipped: **an LLM that
 reads logs is reading text attackers can write.** User-Agent strings, URL
 paths, usernames and error messages land in logs verbatim, and to the model
 they look exactly like evidence. Logmortem is a small worked example of
-defending one such tool: a [threat model](THREAT_MODEL.md) with 18 threats,
+defending one such tool: a [threat model](THREAT_MODEL.md) with 19 threats,
 the mitigations, tests for the mitigated ones, and an eval that seeds prompt injections
 into incident logs and checks whether they reach the draft.
 
@@ -16,6 +16,7 @@ into incident logs and checks whether they reach the draft.
 
 - **Mitigated and tested:** a runtime output guard, inert markdown, secret and
   email redaction before prompting, marked-off untrusted data in the prompt,
+  a noise filter that can't be used to hide requests,
   deploy history limited to real deploys, flood-resistant context, fail-closed schema
   validation, and CI hardening (no expression injection, SHA-pinned actions,
   hash-pinned dependencies, OIDC instead of stored AWS keys, with the AWS-side
@@ -64,6 +65,11 @@ and CI, secrets in the workflow, and the supply chain. Hardening in place:
   and line breaks inside a value are shown as `\n`. A log message can no longer
   start a fake "DEPLOY HISTORY" section of its own; before this, one message
   could add two (`tests/test_prompt_structure.py`).
+- **A noise filter that can't hide evidence.** Only successful health checks
+  are dropped. The old filter dropped any line mentioning a health check,
+  including "Task failed ELB health checks" and `GET /healthz 503`, and anyone
+  could hide their requests by sending `User-Agent: ELB-HealthChecker`
+  (`tests/test_noise.py`).
 - **Flood-resistant context.** Repeated lines collapse into one with a count, and
   over-budget windows keep the start *and* end instead of only the first N lines.
 - **Fail closed.** Output that doesn't match the RCA schema produces no draft.
@@ -211,7 +217,7 @@ but used the wrong config key.
 
 1. Fetches CloudWatch log events for the incident window (plus 10 min pre-window for context)
 2. Pulls the deploys from the 24h before the incident: GitHub Actions runs triggered by a push (or manual dispatch) on the default branch. Pull request runs, other branches and runs after the incident starts are skipped
-3. Filters health check noise automatically
+3. Drops routine health checks only when they succeeded. Failed health checks stay, and a User-Agent alone never hides a line. All times are converted to UTC so logs and deploys line up
 4. Redacts secrets and emails, collapses repeated lines, and fits the window to the context budget
 5. Sends everything to Claude with a structured RCA prompt, with every untrusted value kept on one line inside randomly tagged blocks, then validates the output against the RCA schema
 6. Runs the output guard: unverified commit references marked, dangerous action items withheld, URLs/IPs defanged
@@ -255,6 +261,9 @@ to the GitHub Actions job summary — visible directly in the failed run.
 ---
 
 ## Usage
+
+Times without an offset are read as UTC. To give a local time, add the offset
+(`2026-04-07T19:00:00-07:00`).
 
 ```bash
 # Basic — logs only
