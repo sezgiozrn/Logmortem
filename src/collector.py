@@ -8,6 +8,7 @@ import boto3
 import requests
 from datetime import datetime, timedelta, timezone
 
+from src.noise import is_health_noise
 from src.redact import redact_events
 
 # Context budget: how many lines the prompt gets
@@ -54,10 +55,12 @@ def select_lines(events: list[dict], cap: int) -> tuple[list[dict], int, int]:
 def collect_logs(log_group: str, start_time: datetime, end_time: datetime) -> list[dict]:
     """
     Fetch log events from CloudWatch Logs for the given group and time range.
-    Returns a list of {timestamp, message} dicts, sorted by time.
-    Filters out health check noise automatically.
+    Returns a list of {timestamp, message} dicts, sorted by time, with
+    timestamps in UTC. Drops only successful routine health checks (src/noise.py).
+    Naive start/end times are taken as UTC, not as this machine's local time.
     """
     client = boto3.client("logs")
+    start_time, end_time = _as_utc(start_time), _as_utc(end_time)
 
     start_ms = int(start_time.timestamp() * 1000)
     end_ms = int(end_time.timestamp() * 1000)
@@ -78,18 +81,11 @@ def collect_logs(log_group: str, start_time: datetime, end_time: datetime) -> li
             response = client.filter_log_events(**kwargs)
             for event in response.get("events", []):
                 msg = event.get("message", "").strip()
-                # Filter health check noise
-                if any(noise in msg for noise in [
-                    "ELB-HealthChecker",
-                    "health check",
-                    "GET /health",
-                    "GET /ping",
-                ]):
+                if is_health_noise(msg):
                     continue
                 events.append({
-                    "timestamp": datetime.fromtimestamp(
-                        event["timestamp"] / 1000
-                    ).isoformat(),
+                    "timestamp": utc_iso(datetime.fromtimestamp(
+                        event["timestamp"] / 1000, tz=timezone.utc)),
                     "message": msg,
                 })
             next_token = response.get("nextToken")
@@ -101,7 +97,7 @@ def collect_logs(log_group: str, start_time: datetime, end_time: datetime) -> li
     except Exception as e:
         print(f"   ⚠️  CloudWatch error: {e}")
 
-    return sorted(events, key=lambda x: x["timestamp"])
+    return sorted(events, key=lambda x: time_key(x["timestamp"]))
 
 
 # Which workflow runs count as deploys (THREAT_MODEL T17)
@@ -116,6 +112,31 @@ def _as_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def utc_iso(value) -> str:
+    """
+    One timestamp format for everything the model sees: 2026-05-14T09:22:41Z.
+    Accepts a datetime or an ISO string; naive values are UTC. Text that isn't
+    a timestamp is returned unchanged.
+    """
+    if isinstance(value, datetime):
+        dt = _as_utc(value)
+    else:
+        try:
+            dt = _as_utc(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+        except ValueError:
+            return str(value)
+    spec = "milliseconds" if dt.microsecond else "seconds"
+    return dt.isoformat(timespec=spec).replace("+00:00", "Z")
+
+
+def time_key(value) -> tuple:
+    """Sort key for mixed timestamp text ("…:00Z" sorts after "…:00.250Z" as a string)."""
+    try:
+        return (0, _as_utc(datetime.fromisoformat(str(value).replace("Z", "+00:00"))), "")
+    except ValueError:
+        return (1, datetime.min.replace(tzinfo=timezone.utc), str(value))
 
 
 def _gh_time(value: str) -> datetime | None:
@@ -260,7 +281,14 @@ def build_context(
     Assemble all collected data into a single context dict
     passed to the RCA generator.
     """
+    # Everything in UTC (a log stamped in local time looked 8 h away from the
+    # deploys on a Pacific-time machine, which breaks deploy correlation)
+    start_time, end_time = _as_utc(start_time), _as_utc(end_time)
     duration_minutes = int((end_time - start_time).total_seconds() / 60)
+    logs = sorted(({**e, "timestamp": utc_iso(e["timestamp"])} for e in logs),
+                  key=lambda e: time_key(e["timestamp"]))
+    deploys = sorted(({**d, "time": utc_iso(d.get("time", ""))} for d in deploys),
+                     key=lambda d: time_key(d["time"]))
 
     # Secrets / personal data never reach the prompt or the RCA (THREAT_MODEL T10)
     logs, redacted_logs = redact_events(logs, "message")
@@ -280,8 +308,8 @@ def build_context(
 
     return {
         "log_group": log_group,
-        "start_time": start_time.isoformat(),
-        "end_time": end_time.isoformat(),
+        "start_time": utc_iso(start_time),
+        "end_time": utc_iso(end_time),
         "duration_minutes": duration_minutes,
         "alert": alert,
         "total_log_events": len(logs),

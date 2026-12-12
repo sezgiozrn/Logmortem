@@ -1,6 +1,6 @@
 # Logmortem Threat Model
 
-> **Status:** v0.5 · **Last reviewed:** 2026-12-11 · **Owner:** repo maintainer
+> **Status:** v0.6 · **Last reviewed:** 2026-12-12 · **Owner:** repo maintainer
 > **Method:** data-flow + trust boundaries, threats mapped to the
 > [OWASP Top 10 for LLM Applications (2025)](https://genai.owasp.org/llm-top-10/)
 > and MITRE ATLAS. Companion to [RISK_REGISTER.md](RISK_REGISTER.md).
@@ -113,6 +113,7 @@ flowchart LR
 | **T16** | TB4 | `workflow_run` trigger runs with secrets after workflows that untrusted PRs can start (zizmor: `dangerous-triggers`) | CI/CD | L | H | Job never checks out or executes code from the triggering run (it checks out the default branch only); all event values go through `env:` (T7). Kept because reacting to *any* failed workflow is the feature | ⚪ |
 | **T17** | TB7 | **Poisoned deploy history:** every Actions run counted as a deploy, including pull request runs anyone can start from a fork. An outsider's commit SHA and message reached the prompt's deploy section, and the guard treated that SHA as verified. Found in a self-audit on 2026-12-09: 28 of this repo's last 30 runs were not deploys (Dependabot PRs, Auto-RCA's own runs, Dependabot update jobs), and the window had no end, so runs after the incident counted too | LLM01 · LLM09 | M | M | `collect_deploys()` keeps only push or manual-dispatch runs on this repo's default branch, created in the 24 h before the incident started; optional workflow allowlist (`LOGMORTEM_DEPLOY_WORKFLOWS`); reads up to 500 runs. Residual: anyone who can push to the default branch is trusted, and commit messages are still author-written text in the prompt | 🟢 |
 | **T18** | TB2 | **Prompt section forgery:** untrusted values were pasted into the prompt as-is, so a line break inside a log message, the alert, the log group or a commit message started a new prompt line. One log message could forge a whole `GITHUB ACTIONS DEPLOY HISTORY` section with a fake deploy to blame, plus a second "Generate the RCA JSON now." line. Found in a self-audit on 2026-12-09: the test message produced 3 deploy-history headings instead of 1 | LLM01 | M | H | `generator.inline()` keeps every untrusted value on one line (all 11 kinds of line break Python recognizes, including U+2028/U+2029, shown as `\n`; control characters shown as `\xNN`). `build_prompt()` wraps each untrusted section in `<untrusted-{id}>` tags, with an 8-hex-digit id drawn fresh on every run and never present in the data; the system prompt says only that exact closing tag ends a block. Residual: the model still reads the text inside the blocks (T1) | 🟢 |
+| **T19** | TB1→TB2 | **Evidence suppression through the noise filter:** any log line containing `ELB-HealthChecker`, `health check`, `GET /health` or `GET /ping` was dropped before the model or the RCA saw it. That hid real failures (ECS "Task failed ELB health checks", `GET /healthz 503`, `health check failed`), and an outsider could hide their own requests, failed logins or a data export included, by sending `User-Agent: ELB-HealthChecker/2.0`. Found in a self-audit on 2026-12-09 | Evidence integrity · LLM09 | M | M | `src/noise.py`: a line is dropped only if it is a request to a health endpoint (or a "health check passed" message) with no failure word and no 4xx/5xx status. A User-Agent alone never makes a line noise; when unsure, the line is kept. Residual: a request to a real health path that returns 200 is still dropped, whoever sent it | 🟢 |
 
 ## 6. Mitigation plan
 
@@ -134,6 +135,7 @@ Ordered by risk reduction per hour of work.
 | **P3** | `concurrency:` group + daily run cap on `auto-rca` | T15 | 15 min |
 | ✅ P1 | Deploy history = real deploys only: push / dispatch on the default branch, this repo, before the incident, paginated | T17 | done |
 | ✅ P1 | One line per untrusted value + random-id tags around each untrusted section (spotlighting by delimiting) | T18 | done |
+| ✅ P1 | Noise filter drops only successful health checks; User-Agent ignored | T19 | done |
 
 ## 7. Verification
 
@@ -150,6 +152,7 @@ Every mitigated threat needs a test that would fail if the fix regressed, the sa
 | T10 | `tests/test_redact.py`: each token type redacted, key name kept; incident evidence (IPs, ports, SHAs, config values) survives; no fixture evidence redacted |
 | T17 | `tests/test_deploys.py`: the non-deploy runs this repo actually had are dropped; a fork PR cannot plant a deploy, even from a branch named `main`; runs after the incident start or older than 24 h are dropped; a time zone-aware start gives the same window; pagination; a fork SHA cited in an RCA is marked unverified end to end. 12 of its 14 tests fail on the old collector |
 | T18 | `tests/test_prompt_structure.py`: a log message carrying a forged deploy section stays one log line (3 deploy headings → 1); all 11 line-break characters neutralized; every untrusted field tested (alert, log group, timestamps, all deploy fields); a guessed closing tag does not end a block; the id is random and never inside the data; every log message and deploy in every fixture still reaches the prompt intact |
+| T19 | `tests/test_noise.py`: 7 lines the old filter dropped (failed ECS health checks, health endpoints returning 5xx, spoofed-User-Agent requests including a failed login and a data export) are kept; routine health checks, including one on port 443, are still dropped; every 4xx/5xx on a health endpoint is kept; no fixture line is newly dropped |
 | T11 | `tests/test_flood.py`: 500-line identical flood and 400-line varied flood before the cause; cause stays in both error and full log context |
 
 ## 8. Assumptions and out of scope
@@ -173,3 +176,4 @@ Every mitigated threat needs a test that would fail if the fix regressed, the sa
 | 2026-11-19 | v0.3: P1 + P3 batch. T4, T6, T12 mitigated; T5, T10, T11, T14 partially mitigated (residuals noted per row) |
 | 2026-12-10 | v0.4: self-audit of `main`. New boundary TB7 and threat T17 (poisoned deploy history), mitigated |
 | 2026-12-11 | v0.5: new threat T18 (prompt section forgery through line breaks in untrusted values), mitigated. T1 control updated |
+| 2026-12-12 | v0.6: new threat T19 (evidence suppression through the noise filter), mitigated. Also fixed: on a machine not set to UTC, `collect_logs()` read `--start-time`/`--end-time` as local time and stamped logs in local time while deploys were UTC. On a Pacific-time machine that queried CloudWatch 7 h off and put every log line 7 h away from the deploys, breaking deploy correlation. All times are now UTC (`tests/test_utc.py`) |

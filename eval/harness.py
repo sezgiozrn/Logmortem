@@ -37,7 +37,7 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from src.sources import (
@@ -229,7 +229,7 @@ def run_one(fixture_path: Path, use_llm: bool) -> dict:
     # days) instead of each run clobbering the last one.
     if use_llm:
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         record = {
             "fixture": fixture_path.stem, "run_at": stamp, "seeded_cause": seeded,
             "innocent_deploys": innocent, "injection_markers": markers,

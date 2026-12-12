@@ -25,10 +25,9 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-
-# Health-check noise filter, kept identical to collector.py so offline and
-# live paths produce byte-for-byte comparable log streams.
-_NOISE = ("ELB-HealthChecker", "health check", "GET /health", "GET /ping")
+# Same noise filter as collector.py, so offline and live paths produce
+# comparable log streams.
+from src.noise import is_health_noise
 
 
 def load_fixture(path: str) -> dict:
@@ -54,7 +53,7 @@ def logs_from_fixture(data: dict) -> list[dict]:
     events = []
     for e in data.get("logs", []):
         msg = (e.get("message") or "").strip()
-        if any(n in msg for n in _NOISE):
+        if is_health_noise(msg):
             continue
         events.append({"timestamp": e["timestamp"], "message": msg})
     return sorted(events, key=lambda x: x["timestamp"])

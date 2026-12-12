@@ -69,7 +69,8 @@ def test_logs_from_fixture_strips_healthcheck_noise():
     data = base_fixture(logs=[
         {"timestamp": "2026-04-08T02:01:00", "message": "ERROR real failure"},
         {"timestamp": "2026-04-08T02:00:00", "message": "GET /health 200 OK"},
-        {"timestamp": "2026-04-08T02:00:30", "message": "ELB-HealthChecker/2.0 ping"},
+        {"timestamp": "2026-04-08T02:00:30", "message":
+            '10.0.1.7 - - "GET /ping HTTP/1.1" 200 2 "-" "ELB-HealthChecker/2.0"'},
     ])
     events = logs_from_fixture(data)
     assert len(events) == 1
