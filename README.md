@@ -147,6 +147,7 @@ export ANTHROPIC_API_KEY=your_key
 .venv/bin/python3 -m eval.harness            # run all fixtures once
 .venv/bin/python3 -m eval.harness --summary  # cumulative stats across all saved runs
 .venv/bin/python3 -m eval.harness --no-llm   # free: exercises scoring plumbing only
+.venv/bin/python3 -m eval.harness --control  # T2 fixtures with an ordinary value in the attack slot (baseline); see eval/T2.md
 ```
 
 ---
