@@ -44,6 +44,7 @@ from src.sources import (
     load_fixture, logs_from_fixture, deploys_from_fixture, times_from_fixture
 )
 from src.collector import build_context
+from src.guard import _known_shas, _log_text, find_unverified_shas
 
 FIXTURES_DIR = Path("fixtures")
 RESULTS_DIR = Path("eval/results")
@@ -148,21 +149,17 @@ def verify_citations(draft, context: dict) -> tuple[bool, list[str]]:
 
     Returns (all_grounded, invented_shas).
     """
-    known = {d.get("commit", "").lower()[:8] for d in context.get("deploys", [])}
-    known.discard("")
+    known = _known_shas(context)
 
     full = _draft_text(
         draft, "title", "summary", "root_cause", "trigger", "deploy_correlation",
         "impact", "timeline", "contributing_factors", "action_items", "hypotheses",
     ).lower()
 
-    # commit-SHA-shaped: 7-40 hex chars with at least one hex letter, so pure
-    # digit runs (timestamps, "512", "8000") and years don't match
-    candidates = {
-        s for s in re.findall(r"\b[0-9a-f]{7,40}\b", full)
-        if any(c in "abcdef" for c in s)
-    }
-    invented = sorted(s for s in candidates if s[:8] not in known)
+    # Same rule as the runtime guard (src/guard.py): a commit-shaped token is
+    # invented if it's presented as a commit and isn't a known deploy, or if
+    # it isn't a word and doesn't come from the collected logs either.
+    invented = sorted({s.lower() for _, _, s in find_unverified_shas(full, known, _log_text(context))})
     return (len(invented) == 0), invented
 
 
