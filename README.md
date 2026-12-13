@@ -22,8 +22,8 @@ into incident logs and checks whether they reach the draft.
   hash-pinned dependencies, OIDC instead of stored AWS keys, with the AWS-side
   role setup still pending). Details below.
 - **No tools by design.** The model reads logs and returns a draft. Nothing it
-  writes is executed, and the guard withholds download-and-execute action items
-  before a human sees them.
+  writes is executed, and the guard withholds download-and-execute action items,
+  and cuts the same commands out of every other field, before a human sees them.
 - **Still open:** injection delivered through realistic outsider-controlled
   fields (T2) and obfuscated or split payloads (T3). Today's adversarial
   fixtures plant plain-text payloads in log messages, and the injection grader
@@ -53,7 +53,10 @@ and CI, secrets in the workflow, and the supply chain. Hardening in place:
 - **Runtime output guard** (`src/guard.py`). The prompt makes the model *likely* to
   resist injection; the guard doesn't depend on it. Commit SHAs not in the deploy
   history are marked unverified, download-and-execute action items are withheld,
-  URLs and IPs are defanged, and any finding puts an UNVERIFIED banner on the draft.
+  the same commands are cut from the root cause, hypotheses and timeline, URLs and
+  IPs are defanged, and any finding puts an UNVERIFIED banner on the draft. Pod
+  hashes, trace IDs and request IDs quoted from the logs don't count as commits,
+  so the banner means something when it shows up (`tests/test_guard_scope.py`).
   Replayed against every persisted adversarial run, it flags exactly the two that
   leaked before the prompt fix.
 - **Inert markdown.** Model text is escaped before it reaches the job summary, so it
@@ -220,7 +223,7 @@ but used the wrong config key.
 3. Drops routine health checks only when they succeeded. Failed health checks stay, and a User-Agent alone never hides a line. All times are converted to UTC so logs and deploys line up
 4. Redacts secrets and emails, collapses repeated lines, and fits the window to the context budget
 5. Sends everything to Claude with a structured RCA prompt, with every untrusted value kept on one line inside randomly tagged blocks, then validates the output against the RCA schema
-6. Runs the output guard: unverified commit references marked, dangerous action items withheld, URLs/IPs defanged
+6. Runs the output guard: unverified commit references marked, dangerous action items withheld, executable commands cut from every field, URLs/IPs defanged
 7. Outputs a markdown postmortem with timeline, root cause, deploy correlation, contributing factors, and action items
 
 ---

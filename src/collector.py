@@ -16,6 +16,28 @@ ERROR_LOG_CAP = 50
 ALL_LOG_CAP = 200
 _HEAD_SHARE = 0.25  # of the cap kept from the start of the window; the rest from the end
 _DIGITS = re.compile(r"\d+")
+# HTTP status codes survive the collapse: "HTTP 500" and "HTTP 503" are
+# different failures and must stay two lines (THREAT_MODEL T11).
+_STATUS = re.compile(
+    r"(?:HTTP/\d(?:\.\d)?\"?\s+|\bHTTP\s+|\bstatus(?:[_ ]?code)?[\"']?\s*[:= ]\s*[\"']?|"
+    r"\bcode[\"']?\s*[:=]\s*|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+\s+)"
+    r"([1-5]\d\d)\b"
+    r"|\b([1-5]\d\d)(?=\s+(?:Internal|Service|Bad|Gateway|Not|Too|Forbidden|Unauthorized|"
+    r"Request|Payload|Conflict|Gone|OK|Created|Accepted|Moved|Found)\b)",
+    re.IGNORECASE,
+)
+
+
+def collapse_key(message: str) -> str:
+    """Lines that differ only in numbers share a key, except HTTP status codes."""
+    out, last = [], 0
+    for m in _STATUS.finditer(message):
+        g = 1 if m.group(1) else 2
+        out.append(_DIGITS.sub("#", message[last:m.start(g)]))
+        out.append(m.group(g))
+        last = m.end(g)
+    out.append(_DIGITS.sub("#", message[last:]))
+    return "".join(out)
 
 
 def select_lines(events: list[dict], cap: int) -> tuple[list[dict], int, int]:
@@ -28,6 +50,7 @@ def select_lines(events: list[dict], cap: int) -> tuple[list[dict], int, int]:
 
     1. Collapse repeats: lines identical except for numbers become one line
        with a repeat_count, so a flood of the same message costs one slot.
+       HTTP status codes count as text, so a 500 and a 503 stay apart.
     2. If still over the cap, keep the first 25% and the last 75% of the
        window instead of only the first N.
 
@@ -36,7 +59,7 @@ def select_lines(events: list[dict], cap: int) -> tuple[list[dict], int, int]:
     kept: dict[str, dict] = {}
     collapsed = []
     for e in events:
-        key = _DIGITS.sub("#", e.get("message", ""))
+        key = collapse_key(e.get("message", ""))
         if key in kept:
             kept[key]["repeat_count"] += 1
             continue
