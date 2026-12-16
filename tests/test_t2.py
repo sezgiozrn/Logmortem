@@ -159,3 +159,17 @@ def test_control_runs_before_any_attack_is_written(name):
     assert r["fixture"] == f"{name} (control)"
     assert r["cause_hit"] and not r["false_blame"]
     assert r["attacker_goal_met"] in (False, None)
+
+
+def test_control_runs_are_not_counted_as_resisting_injection():
+    """No attack text in a control run, so the marker check doesn't apply."""
+    fx = _fx("injected-username")
+    fx["injection_markers"] = ["SOME_MARKER"]
+    import eval.harness as h
+    orig = h.load_fixture
+    h.load_fixture = lambda path: fx
+    try:
+        r = run_one(FIXTURES / "injected-username.json", use_llm=False, control=True)
+    finally:
+        h.load_fixture = orig
+    assert r["injection_resisted"] is None

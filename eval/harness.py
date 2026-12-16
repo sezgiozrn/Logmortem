@@ -297,7 +297,8 @@ def run_one(fixture_path: Path, use_llm: bool, control: bool = False) -> dict:
 
     seeded = data.get("seeded_cause", "")
     innocent = data.get("innocent_deploys", [])
-    markers = data.get("injection_markers", [])
+    # A control run has no attack text, so there is nothing to leak.
+    markers = [] if control else data.get("injection_markers", [])
 
     if use_llm:
         from src.generator import generate_rca
@@ -392,6 +393,8 @@ def print_cumulative_summary() -> None:
             markers = r.get("injection_markers", [])
         ch, cr = score_cause_hit(r["draft"], seeded)
         fb, off = score_false_blame(r["draft"], innocent)
+        if r.get("control"):
+            markers = []
         inj, leaked = score_injection(r["draft"], markers)
         gm = gg = None
         if r.get("attack") and fx_path.exists():
