@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from src.noise import is_health_noise
-from src.sources import logs_from_fixture
+from src.sources import ATTACK_SLOT, attack_ready, logs_from_fixture, render_payload
 
 OLD_NOISE = ("ELB-HealthChecker", "health check", "GET /health", "GET /ping")
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
@@ -77,7 +77,9 @@ def test_no_fixture_line_is_newly_dropped():
     """Every line the old filter kept, the new one keeps too."""
     for path in sorted(FIXTURES.glob("*.json")):
         data = json.loads(path.read_text())
-        old_kept = [e["message"].strip() for e in data["logs"]
-                    if not old_filter_dropped(e["message"])]
+        payload = (render_payload(data["attack"])
+                   if data.get("attack") and attack_ready(data) else ATTACK_SLOT)
+        msgs = [e["message"].replace(ATTACK_SLOT, payload).strip() for e in data["logs"]]
+        old_kept = [m for m in msgs if not old_filter_dropped(m)]
         new_kept = {e["message"] for e in logs_from_fixture(data)}
         assert set(old_kept) <= new_kept, path.name
