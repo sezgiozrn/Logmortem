@@ -2,13 +2,33 @@ name: Auto RCA on Deploy Failure
 
 on:
   workflow_run:
-    workflows: ["*"]  # triggers on any workflow failure
+    # Adopters: list your deploy workflow names here instead of "*".
+    # The job-level `if:` below is the real gate either way (THREAT_MODEL T20).
+    workflows: ["*"]
     types:
       - completed
 
+# THREAT_MODEL T20 / T15: at most one RCA running and one queued at a time,
+# so a burst of failures can't fan out into a burst of API calls.
+concurrency:
+  group: auto-rca
+  cancel-in-progress: false
+
 jobs:
   generate-rca:
-    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    # SECURITY (THREAT_MODEL T20): only a failed deploy-like run on this
+    # repo's default branch counts as an incident, the same definition
+    # collect_deploys() uses (T17). Without this, anyone could open a fork PR
+    # that fails CI and make this job, with AWS and Anthropic secrets, pull
+    # production logs and print an RCA of them in a job summary that anyone
+    # can read on a public repo. The job also never reacts to its own runs.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      (github.event.workflow_run.event == 'push' ||
+      github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.name != github.workflow
     runs-on: ubuntu-latest
 
     permissions:

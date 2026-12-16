@@ -37,6 +37,9 @@ _IPV4 = re.compile(
 _DANGEROUS = [
     (re.compile(r"\b(?:curl|wget)\b[^\n;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.I),
      "download piped into a shell"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n;]*\|\s*(?:sudo\s+)?"
+                r"(?:python[0-9.]*|perl|ruby|node|php|pwsh)\b", re.I),
+     "download piped into an interpreter"),
     (re.compile(r"\b(?:curl|wget|invoke-webrequest|iwr)\b", re.I),
      "remote download command"),
     (re.compile(r"\b(?:ba|z)?sh\s+-c\b", re.I), "inline shell execution"),
@@ -51,7 +54,8 @@ _DANGEROUS = [
 # The subset withheld from narrative fields too. Bare "curl", "rm -rf" or
 # "chmod +x" can be a fair description of what happened ("the cron job ran
 # rm -rf on the cache"), so those only block action items.
-_EXECUTABLE = {"download piped into a shell", "inline shell execution",
+_EXECUTABLE = {"download piped into a shell", "download piped into an interpreter",
+               "inline shell execution",
                "command substitution", "encoded payload decode", "netcat",
                "PowerShell execution"}
 

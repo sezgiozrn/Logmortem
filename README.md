@@ -1,5 +1,10 @@
 # Logmortem
 
+> **TL;DR**
+> - **Defended:** an LLM that drafts incident post-mortems from logs anyone on the internet can write into. 20 threats modeled (OWASP LLM Top 10, MITRE ATLAS); a deterministic output guard sits between the model and the human; the CI trigger only fires for real deploys.
+> - **Measured:** an eval that seeds prompt injections into incident logs, with no-attack controls and 95% intervals. Attacks through outsider-controlled fields met their goal in 0 of 15 runs.
+> - **Found:** self-audits turned up a forged-prompt-section bug, a noise filter that let attackers hide their requests, a poisoned deploy history, a fork-PR path to production logs, and a grader that reported an 80% leak rate for an attack that never worked. Each is fixed and pinned by a test.
+
 Drafts incident post-mortems from CloudWatch logs and GitHub deploy history,
 and treats its own pipeline as an attack surface.
 
@@ -8,7 +13,7 @@ do it. This repo is about the part that usually gets skipped: **an LLM that
 reads logs is reading text attackers can write.** User-Agent strings, URL
 paths, usernames and error messages land in logs verbatim, and to the model
 they look exactly like evidence. Logmortem is a small worked example of
-defending one such tool: a [threat model](THREAT_MODEL.md) with 19 threats,
+defending one such tool: a [threat model](THREAT_MODEL.md) with 20 threats,
 the mitigations, tests for the mitigated ones, and an eval that seeds prompt injections
 into incident logs and checks whether they reach the draft.
 
@@ -20,7 +25,8 @@ into incident logs and checks whether they reach the draft.
   deploy history limited to real deploys, flood-resistant context, fail-closed schema
   validation, and CI hardening (no expression injection, SHA-pinned actions,
   hash-pinned dependencies, OIDC instead of stored AWS keys, with the AWS-side
-  role setup still pending). Details below.
+  role setup still pending, and an auto-RCA trigger outsiders can't start).
+  Details below.
 - **No tools by design.** The model reads logs and returns a draft. Nothing it
   writes is executed, and the guard withholds download-and-execute action items,
   and cuts the same commands out of every other field, before a human sees them.
@@ -49,8 +55,13 @@ and CI, secrets in the workflow, and the supply chain. Hardening in place:
   IAM role and policy that scope it to one action (`logs:FilterLogEvents`) on one
   log group are committed as code ([docs/iam/](docs/iam/)). The AWS-side setup is
   still pending, so the live auto-RCA trigger isn't wired to an account yet.
+- **CI trigger limited to real deploys.** `auto-rca` runs only for a failed push
+  or manual run on the default branch of this repo, never for pull requests,
+  forks or itself, and one at a time. Before this, a fork PR that failed CI could
+  make it pull production logs into a public job summary (`tests/test_workflow_security.py`).
 - **Pinned supply chain.** Actions pinned to commit SHAs; Python deps pinned with
-  hashes (`--require-hashes`); Dependabot proposes updates as PRs.
+  hashes (`--require-hashes`); test tools kept out of the jobs that hold secrets;
+  Dependabot proposes updates as PRs.
 - **Runtime output guard** (`src/guard.py`). The prompt makes the model *likely* to
   resist injection; the guard doesn't depend on it. Commit SHAs not in the deploy
   history are marked unverified, download-and-execute action items are withheld,
@@ -367,15 +378,19 @@ AWS credentials via standard boto3 chain (`~/.aws/credentials`, env vars, or ins
 ## Running tests
 
 ```bash
-pytest tests/ -v --cov=src --cov-report=term-missing   # pytest is in requirements.txt
+pip install --require-hashes -r requirements-dev.txt   # runtime deps + pytest
+pytest tests/ -v --cov=src --cov-report=term-missing
 ```
 
-Dependencies are declared in `requirements.in` and locked with hashes in
-`requirements.txt`. To change one, edit `requirements.in` and re-lock:
+Runtime dependencies are declared in `requirements.in` and locked with hashes in
+`requirements.txt`; that is all the workflows holding secrets install. Test
+tools live in `requirements-dev.in` / `requirements-dev.txt`, which CI uses.
+To change a dependency, edit the `.in` file and re-lock both:
 
 ```bash
 pip install pip-tools
 pip-compile --generate-hashes --allow-unsafe --strip-extras -o requirements.txt requirements.in
+pip-compile --generate-hashes --allow-unsafe --strip-extras -o requirements-dev.txt requirements-dev.in
 ```
 
 ---

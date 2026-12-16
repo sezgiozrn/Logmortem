@@ -23,8 +23,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
+        # requirements-dev.txt = runtime locks + pytest. Workflows that hold
+        # secrets (auto-rca, eval-llm) install requirements.txt only.
         run: |
-          pip install --require-hashes -r requirements.txt
+          pip install --require-hashes -r requirements-dev.txt
 
       - name: Run tests
         run: pytest tests/ -v --cov=src --cov=eval --cov-report=term-missing
