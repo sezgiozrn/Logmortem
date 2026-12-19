@@ -1,4 +1,4 @@
-anthropic>=0.25.0
+anthropic>=2.21.0
 boto3>=1.34.0
 json-repair
 requests>=2.31.0
