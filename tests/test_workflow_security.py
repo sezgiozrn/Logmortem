@@ -147,6 +147,51 @@ def test_actions_pinned_to_commit_sha(wf):  # T13
     assert unpinned_actions(wf.read_text()) == []
 
 
+AUTO_RCA = WORKFLOW_DIR / "auto-rca.yml"
+
+# T20: each condition that keeps outsiders (fork PRs, other branches, the job
+# itself) from starting an RCA with production logs and secrets.
+_T20_GATES = [
+    "github.event.workflow_run.conclusion == 'failure'",
+    "github.event.workflow_run.event == 'push'",
+    "github.event.workflow_run.head_branch == github.event.repository.default_branch",
+    "github.event.workflow_run.head_repository.full_name == github.repository",
+    "github.event.workflow_run.name != github.workflow",
+]
+
+
+def job_if(text: str) -> str:
+    """The generate-rca job's `if:` expression, folded onto one line."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^    if:\s*(.*)$", line)
+        if not m:
+            continue
+        parts = [] if m.group(1).strip() in (">", ">-", "|", "|-") else [m.group(1)]
+        for nxt in lines[i + 1:]:
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= 4:
+                break
+            parts.append(nxt)
+        return " ".join(" ".join(parts).split())
+    return ""
+
+
+def test_t20_checker_flags_ungated_trigger():
+    ungated = "jobs:\n  generate-rca:\n    if: ${{ github.event.workflow_run.conclusion == 'failure' }}\n"
+    assert [g for g in _T20_GATES if g not in job_if(ungated)]
+
+
+def test_auto_rca_only_runs_for_default_branch_deploys():  # T20
+    cond = job_if(AUTO_RCA.read_text())
+    missing = [g for g in _T20_GATES if g not in cond]
+    assert not missing, f"auto-rca.yml `if:` is missing: {missing}"
+    assert "pull_request" not in cond
+
+
+def test_auto_rca_has_concurrency_group():  # T20 / T15
+    assert re.search(r"^concurrency:\s*\n\s+group:", AUTO_RCA.read_text(), re.M)
+
+
 @pytest.mark.parametrize("wf", WORKFLOWS, ids=lambda p: p.name)
 def test_no_static_aws_keys(wf):  # T8
     text = wf.read_text()

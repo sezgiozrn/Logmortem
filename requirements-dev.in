@@ -1,0 +1,4 @@
+# Test-only dependencies. Not installed in workflows that hold secrets.
+-r requirements.in
+pytest>=8.0.0
+pytest-cov
