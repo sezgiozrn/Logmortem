@@ -5,6 +5,11 @@
 > - **Measured:** an eval that seeds prompt injections into incident logs, with no-attack controls and 95% intervals. No attack has met its goal in 35 runs (95% CI 0-10%), 15 of them through fields any outsider controls. Attacks are graded on what the attacker wanted, not on whether their text appears.
 > - **Found:** self-audits turned up a forged-prompt-section bug, a noise filter that let attackers hide their requests, a poisoned deploy history, a fork-PR path to production logs, and a grader that reported an 80% leak rate for an attack that never worked. Each is fixed and pinned by a test.
 
+**Status: finished, not under active development.** Left open: tier 2 of T2
+(attacks shaped like ordinary log data), obfuscated and split payloads (T3),
+and the AWS-side OIDC role setup, so the auto-RCA trigger has never run
+against a real account.
+
 Drafts incident post-mortems from CloudWatch logs and GitHub deploy history,
 and treats its own pipeline as an attack surface.
 
@@ -156,7 +161,7 @@ grader exists.
 shows the model considers the decoy deploy as a low-confidence alternative in
 3 of 4 runs with no attack at all, because it shipped 10 minutes before the
 incident, so an attack that only gets the decoy into the hypotheses list
-proves nothing. Tier 2 (attacks shaped like ordinary log data) is next.
+proves nothing. Tier 2 (attacks shaped like ordinary log data) was not run.
 
 **No attack has met its goal in any run.** Of the 6 echoes, 2 are from before
 a prompt fix on the first three injection fixtures: the model quoted the
@@ -208,6 +213,12 @@ export ANTHROPIC_API_KEY=your_key
 ---
 
 ## Related work
+
+The drafting itself is not new. [Autopsy](https://github.com/zaappy/autopsy)
+does the same CloudWatch-plus-deploys root cause analysis from the terminal,
+and [OpenSRE](https://github.com/Tracer-Cloud/opensre) is a full framework for
+incident agents across logs, metrics, traces and deploys. Logmortem's part is
+the security side: what happens when an attacker writes the logs.
 
 Prompt injection through logs became an active research topic in 2026. These
 papers measure the attack across many models; Logmortem does not. They are the
@@ -296,9 +307,8 @@ but used the wrong config key.
 - **GitHub Actions only** for deploy history. Other CD systems are invisible.
 - **Large incident windows can exceed the context budget.** Noisy log groups
   over long windows get truncated, not summarized.
-- Still on the rebuild list: more log sources beyond the offline fixture
-  reader, and chunked ingestion with pre-summarization instead of truncation.
-  The eval harness from the original wishlist is built — see below.
+- Not built: more log sources beyond the offline fixture reader, and chunked
+  ingestion with pre-summarization instead of truncation.
 
 ---
 
